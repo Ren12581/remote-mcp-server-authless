@@ -74,6 +74,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 ThreadingHTTPServer(("127.0.0.1",18061),Handler).serve_forever()
 PY
+(sleep 10; curl -fsS --max-time 10 http://127.0.0.1:18061/qr >/dev/null || true) &
 PUBLIC_URL="https://$RENDER_EXTERNAL_HOSTNAME"
 (
 python3 - "$PORT" "$PUBLIC_URL" <<'PY'
