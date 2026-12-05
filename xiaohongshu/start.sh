@@ -33,6 +33,47 @@ for i in $(seq 1 60); do
 done
 curl -fsS --max-time 3 http://127.0.0.1:18060/health >/dev/null
 curl -sS --max-time 3 http://127.0.0.1:8081/mcp >/dev/null
+# Single-flight QR generation, independent of phone request lifetime.
+env -u MCP_ADMIN_PASSWORD -u XHS_SESSION_B64 python3 - <<'PY' &
+import threading,time,json,urllib.request
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+lock=threading.Lock()
+state={"status":"idle"}
+deadline=0
+def generate():
+    global state,deadline
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:18060/api/v1/login/qrcode",timeout=120) as r:
+            result=json.load(r).get("data",{})
+        if not (result.get("img") or result.get("is_logged_in")): raise ValueError("no QR")
+        with lock:
+            state={"status":"ready","data":result}
+            deadline=time.monotonic()+200
+        print("XHS QR generation PASS",flush=True)
+    except Exception as e:
+        with lock:
+            state={"status":"error"}
+            deadline=time.monotonic()+30
+        print("XHS QR generation FAIL: "+type(e).__name__,flush=True)
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_GET(self):
+        global state,deadline
+        if self.path!="/qr":
+            self.send_error(404);return
+        with lock:
+            if state["status"]!="pending" and (state["status"]=="idle" or time.monotonic()>=deadline):
+                state={"status":"pending"}
+                threading.Thread(target=generate,daemon=True).start()
+            body=json.dumps(state).encode()
+        self.send_response(200)
+        self.send_header("Content-Type","application/json")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Length",str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+ThreadingHTTPServer(("127.0.0.1",18061),Handler).serve_forever()
+PY
 PUBLIC_URL="https://$RENDER_EXTERNAL_HOSTNAME"
 (
 python3 - "$PORT" "$PUBLIC_URL" <<'PY'
