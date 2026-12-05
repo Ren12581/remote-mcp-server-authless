@@ -159,11 +159,24 @@ try:
     check({'search_books','get_book','get_profile','download_book','import_to_weread'} <= names,'required tools available')
     def call(name,args,id):
         result=rpc('tools/call',{'name':name,'arguments':args},id)
-        if result.get('isError'): raise RuntimeError(name+' tool error')
+        if result.get('isError'):
+            message=json.dumps(result,ensure_ascii=False).lower()
+            categories=[('not logged in','not logged in'),('session expired','session expired'),('revoked','session revoked'),('diamwall','mirror protection'),('timeout','timeout'),('deadline exceeded','timeout'),('certificate','certificate error'),('403','HTTP 403'),('401','HTTP 401'),('404','HTTP 404'),('429','rate limited'),('500','upstream HTTP 500'),('502','upstream HTTP 502'),('503','upstream HTTP 503'),('schema','schema validation'),('invalid','invalid data'),('connection','connection error'),('quota','quota error')]
+            category=next((label for pattern,label in categories if pattern in message),'unclassified upstream tool error')
+            print('MCP self-test DIAG: '+name+' '+category,flush=True)
+            raise RuntimeError(name+' tool error')
         return result
     if os.environ.get('ZLIB_EMAIL') and os.environ.get('ZLIB_PASSWORD'):
         stage='profile'
-        call('get_profile',{},3);check(True,'profile and quota')
+        try:
+            call('get_profile',{},3);check(True,'profile and quota')
+        except Exception:
+            print('MCP self-test FAIL: profile and quota',flush=True)
+        try:
+            cli=__import__('subprocess').run(['/usr/local/bin/zlib','profile','--json'],stdout=__import__('subprocess').DEVNULL,stderr=__import__('subprocess').PIPE,timeout=25)
+            check(cli.returncode==0,'native profile CLI')
+        except Exception:
+            print('MCP self-test FAIL: native profile CLI',flush=True)
         stage='search'
         search=next(t for t in tools if t['name']=='search_books')['inputSchema']['properties']
         key=next(k for k in ('query','keyword','q','search') if k in search)
