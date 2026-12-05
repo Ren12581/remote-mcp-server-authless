@@ -13,11 +13,16 @@ fi
 case "$PUBLIC_URL" in https://*) ;; *) echo "MCP_PUBLIC_URL must be HTTPS" >&2; exit 1;; esac
 
 mkdir -p /run/zlib-mcp /root/.config/zlib /tmp/books
-chmod 700 /run/zlib-mcp /root/.config/zlib
-chmod 700 /tmp/books
+chmod 750 /run/zlib-mcp
+chgrp www-data /run/zlib-mcp
+chmod 700 /root/.config/zlib
+chgrp www-data /tmp/books
+chmod 2750 /tmp/books
 printf '%s\n' "$MCP_ADMIN_PASSWORD" | htpasswd -cBi /run/zlib-mcp/htpasswd "$MCP_ADMIN_USER" >/dev/null
-chmod 600 /run/zlib-mcp/htpasswd
+chgrp www-data /run/zlib-mcp/htpasswd
+chmod 640 /run/zlib-mcp/htpasswd
 unset MCP_ADMIN_PASSWORD
+umask 027
 
 # These files are reconstructed in RAM/ephemeral disk on every cold start.
 # Passwords and cookies must be entered in Render secret environment variables, NEVER Git.
