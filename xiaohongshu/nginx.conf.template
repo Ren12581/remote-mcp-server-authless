@@ -32,6 +32,21 @@ http {
             proxy_pass http://127.0.0.1:8081;
         }
 
+        location = /owner-login {
+            auth_basic "XHS MCP owner authorization";
+            auth_basic_user_file /run/xhs-mcp/htpasswd;
+            add_header Cache-Control "no-store" always;
+            default_type text/html;
+            alias /opt/xhs/login.html;
+        }
+        location = /owner/qrcode {
+            auth_basic "XHS MCP owner authorization";
+            auth_basic_user_file /run/xhs-mcp/htpasswd;
+            limit_except GET { deny all; }
+            proxy_set_header Authorization "";
+            add_header Cache-Control "no-store" always;
+            proxy_pass http://127.0.0.1:18060/api/v1/login/qrcode;
+        }
         location / {
             proxy_http_version 1.1;
             proxy_set_header Connection "";
