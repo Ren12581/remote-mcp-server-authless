@@ -1,3 +1,4 @@
+# One approved targeted rerun: correct clean-env/setpriv command ordering found by first real container launch; fixtures and assertions unchanged.
 name: QA dedicated mobile durable image (synthetic only)
 on:
   push:

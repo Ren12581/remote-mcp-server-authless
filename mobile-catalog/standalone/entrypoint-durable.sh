@@ -38,9 +38,9 @@ chown root:www-data /run/yuejing-mobile-htpasswd;chmod 640 /run/yuejing-mobile-h
 # New, explicit, owner-provided credentials only. Upstream CLI flag transport is
 # used only before any public service starts, inside this separate container/UID.
 # No browser cookies, existing ChatGPT session files, environment dumps, or secret logs.
-env -u MOBILE_OAUTH_DATABASE_URL -u MOBILE_OAUTH_STATE_KEY_B64 -u YUEJING_MOBILE_OWNER_USER -u YUEJING_MOBILE_OWNER_PASSWORD setpriv --reuid 10001 --regid 10001 --clear-groups \
+env -u MOBILE_OAUTH_DATABASE_URL -u MOBILE_OAUTH_STATE_KEY_B64 -u MOBILE_OAUTH_INIT_DATABASE_URL -u YUEJING_MOBILE_OWNER_USER -u YUEJING_MOBILE_OWNER_PASSWORD \
     HOME=/run/yuejing-mobile/home XDG_CONFIG_HOME=/run/yuejing-mobile/home/.config XDG_CACHE_HOME=/run/yuejing-mobile/home/.cache \
-    python3 - <<'PY'
+    setpriv --reuid 10001 --regid 10001 --clear-groups python3 - <<'PY'
 import os,subprocess
 try:
  r=subprocess.run(["/usr/local/bin/zlib","login","--domain",os.environ["YUEJING_ZLIB_DOMAIN"],"--email",os.environ["YUEJING_ZLIB_EMAIL"],"--password",os.environ["YUEJING_ZLIB_PASSWORD"]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=100)
