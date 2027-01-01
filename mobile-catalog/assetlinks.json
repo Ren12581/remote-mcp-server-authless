@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "app.nacre.reader",
+      "sha256_cert_fingerprints": [
+        "8B:18:54:11:01:06:96:D1:22:05:1A:F9:6D:60:C8:CC:B0:85:6D:84:2D:4F:74:92:92:F5:FC:24:9A:A9:16:93"
+      ]
+    }
+  }
+]

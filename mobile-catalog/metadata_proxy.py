@@ -39,6 +39,33 @@ def validate(name, args):
         if "order" in args and args["order"] not in ("", "popular", "bestmatch", "date", "titleA", "title", "year", "filesize", "filesizeA"):
             raise ValueError("invalid order")
 
+def metadata_result(name,result):
+    if result.get("isError"):return {"isError":True,"content":[{"type":"text","text":"Metadata lookup failed"}]}
+    data=result.get("structuredContent")
+    if not isinstance(data,dict):
+        content=result.get("content")
+        if not isinstance(content,list) or len(content)!=1 or not isinstance(content[0],dict) or content[0].get("type")!="text":
+            raise ValueError("unsupported metadata response")
+        data=json.loads(content[0].get("text",""))
+    def book(row,detail=False):
+        if not isinstance(row,dict) or not isinstance(row.get("id"),str) or not ID.fullmatch(row["id"]):return None
+        fields={"id":85,"name":300,"extension":20,"language":50,"publisher":180,"year":20,"edition":60,"size":50,"isbn":40,"isbn_10":40,"isbn_13":40,"pages":20,"rating":20}
+        if detail:fields.update({"description":2000,"categories":300})
+        selected={k:str(row[k])[:n] for k,n in fields.items() if isinstance(row.get(k),(str,int,float)) and not isinstance(row.get(k),bool)}
+        if isinstance(row.get("authors"),list):selected["authors"]=[v[:100] for v in row["authors"][:20] if isinstance(v,str)]
+        if not selected.get("name"):return None
+        return selected
+    if name=="search_books":
+        rows=data.get("books")
+        if not isinstance(rows,list):raise ValueError("invalid search metadata")
+        out={"books":[r for r in (book(row) for row in rows[:25]) if r is not None]}
+        for k in ("page","total_pages"):
+            if type(data.get(k)) is int:out[k]=max(1,min(data[k],100))
+    else:
+        out=book(data,True)
+        if out is None:raise ValueError("invalid book metadata")
+    return {"structuredContent":out,"content":[{"type":"text","text":json.dumps(out,ensure_ascii=False)}]}
+
 def error(i, code=-32602, message="Invalid request"):
     return {"jsonrpc":"2.0","id":i,"error":{"code":code,"message":message}}
 
@@ -111,7 +138,7 @@ class RestrictedProxy:
             except (ValueError,TypeError):return error(i,-32602,"Unsupported metadata request")
             result=self.request(method,{"name":name,"arguments":args})
             if "error" in result:return error(i,-32603,"Metadata upstream unavailable")
-            return {"jsonrpc":"2.0","id":i,"result":result["result"]}
+            return {"jsonrpc":"2.0","id":i,"result":metadata_result(name,result["result"])}
         return error(i,-32601,"Method unavailable")
 
 def serve(argv):
