@@ -1,0 +1,22 @@
+name: QA dedicated mobile durable image (synthetic only)
+on:
+  push:
+    branches: [qa/yuejing-mobile-durable-20270101]
+    paths:
+      - '.github/workflows/qa-mobile-durable.yml'
+permissions:
+  contents: read
+jobs:
+  image-build-and-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build real dedicated durable image (local, no push)
+        run: |
+          docker build --file mobile-catalog/standalone/Dockerfile.mobile.durable --tag yuejing-mobile-durable-qa:local .
+          docker image inspect --format 'Local image size bytes: {{.Size}}' yuejing-mobile-durable-qa:local
+      - name: Verify actual image and isolated synthetic startup, migration, OAuth and replacement
+        run: bash mobile-catalog/qa/run-container-qa.sh yuejing-mobile-durable-qa:local

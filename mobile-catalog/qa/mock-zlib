@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""CI-only mock. Mounted over the real binary by the QA workflow only.
+Never copied into the release image, never connects to the network."""
+import sys,json,os,pathlib
+SENSITIVE=(b'MOBILE_OAUTH_DATABASE_URL=',b'MOBILE_OAUTH_STATE_KEY_B64=',b'MOBILE_OAUTH_INIT_DATABASE_URL=',b'YUEJING_MOBILE_OWNER_PASSWORD=',b'MCP_ADMIN_PASSWORD=')
+def verify_process_boundary():
+    if any(os.environ.get(k.decode().rstrip('=')) for k in SENSITIVE):raise SystemExit('Sensitive env reached mock')
+    for p in pathlib.Path('/proc').iterdir():
+        if not p.name.isdecimal():continue
+        try:
+            uid=next(x for x in (p/'status').read_text().splitlines() if x.startswith('Uid:')).split()[2]
+            if int(uid) not in (0,10002,os.geteuid()):continue
+            data=(p/'environ').read_bytes()
+            if any(k in data for k in SENSITIVE):raise SystemExit('Sensitive env accessible to mobile child')
+        except (OSError,ValueError,StopIteration):pass
+verify_process_boundary()
+if len(sys.argv)<2:raise SystemExit(2)
+if sys.argv[1]=="login":
+    if sys.argv[2:]!=["--domain","https://upstream-qa.example","--email","qa-owner@fixture.invalid","--password","fixture-only-upstream-password"]:
+        raise SystemExit(3)
+    raise SystemExit(0)
+if sys.argv[1:] != ["mcp","--read-only","--allowed-dir","/run/yuejing-mobile/home"]:
+    raise SystemExit(4)
+for line in sys.stdin:
+    req=json.loads(line);i=req.get("id");m=req.get("method")
+    if i is None:continue
+    if m=="initialize":
+        result={"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"Synthetic fixture","version":"1"}}
+    elif m=="tools/list":
+        result={"tools":[{"name":n,"inputSchema":{"type":"object"}} for n in ("search_books","get_book","download_book")]}
+    elif m=="tools/call":
+        name=req["params"]["name"]
+        if name=="search_books":
+            result={"structuredContent":{"books":[{"id":"5:aa","name":"Original blue-lamp fixture","authors":["Original author"],"extension":"epub","downloadUrl":"https://fixture.invalid/forbidden"}],"page":1,"total_pages":1}}
+        elif name=="get_book":
+            result={"structuredContent":{"id":"5:aa","name":"Original blue-lamp fixture","description":"Original synthetic metadata only","extension":"epub"}}
+        else:
+            raise SystemExit("Forbidden tool reached mock upstream")
+    else:raise SystemExit("Forbidden method reached mock upstream")
+    print(json.dumps({"jsonrpc":"2.0","id":i,"result":result}),flush=True)

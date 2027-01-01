@@ -1,0 +1,20 @@
+# Dockerfile-specific context whitelist; legacy root .dockerignore remains untouched.
+**
+!mobile-catalog/
+mobile-catalog/**
+!mobile-catalog/metadata_proxy.py
+!mobile-catalog/oauth_guard.py
+!mobile-catalog/nginx-mobile.conf
+!mobile-catalog/nginx-mobile-http.conf
+!mobile-catalog/assetlinks.json
+!mobile-catalog/standalone/
+mobile-catalog/standalone/**
+!mobile-catalog/standalone/Dockerfile.mobile.durable
+!mobile-catalog/standalone/Dockerfile.mobile.durable.dockerignore
+!mobile-catalog/standalone/entrypoint-durable.sh
+!mobile-catalog/standalone/nginx-standalone.template
+!mobile-catalog/durable/
+mobile-catalog/durable/**
+!mobile-catalog/durable/durable_oauth.py
+!mobile-catalog/durable/durable_store.py
+!mobile-catalog/durable/requirements-durable.txt

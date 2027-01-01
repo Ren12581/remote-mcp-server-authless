@@ -1,0 +1,4 @@
+# Reuse the pinned gateway. This extra dependency set is mobile-only.
+mcp-stdio==0.46.11
+psycopg[binary]==3.3.2
+cryptography==50.0.0
