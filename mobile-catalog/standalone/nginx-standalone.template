@@ -1,0 +1,17 @@
+user www-data;
+worker_processes 1;
+error_log /dev/stderr warn;
+pid /tmp/nginx.pid;
+events { worker_connections 128; }
+http {
+    access_log off;
+    include /opt/yuejing-mobile/nginx-mobile-http.conf;
+    server {
+        listen {{PORT}};
+        server_name _;
+        location = /health { default_type text/plain; return 200 "ok\n"; }
+        include /etc/nginx/mobile-routes.conf;
+        # Standalone mobile service has no old ChatGPT/root issuer, downloads or /books.
+        location / { return 404; }
+    }
+}

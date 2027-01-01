@@ -1,0 +1,27 @@
+# Example only; do not import before owner authorization.
+services:
+  - type: web
+    name: yuejing-mobile-catalog
+    runtime: docker
+    plan: free
+    dockerfilePath: ./mobile-catalog/standalone/Dockerfile.mobile.durable
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: off
+    envVars:
+      - key: YUEJING_MOBILE_HOST
+        sync: false
+      - key: YUEJING_MOBILE_OWNER_USER
+        sync: false
+      - key: YUEJING_MOBILE_OWNER_PASSWORD
+        sync: false
+      - key: YUEJING_ZLIB_DOMAIN
+        sync: false
+      - key: YUEJING_ZLIB_EMAIL
+        sync: false
+      - key: YUEJING_ZLIB_PASSWORD
+        sync: false
+      - key: MOBILE_OAUTH_DATABASE_URL
+        sync: false
+      - key: MOBILE_OAUTH_STATE_KEY_B64
+        sync: false

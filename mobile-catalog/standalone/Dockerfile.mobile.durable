@@ -1,0 +1,23 @@
+# Dedicated mobile-only deployment template. Do not select the old Dockerfile.
+FROM golang:1.26-alpine AS zlib-builder
+RUN apk add --no-cache git ca-certificates
+WORKDIR /src
+RUN git init . && git remote add origin https://github.com/heartleo/zlib.git \
+    && git fetch --depth 1 origin 802fdffdfbde3a1f2db748a7c17f8cb682af2978 \
+    && git checkout --detach FETCH_HEAD \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/zlib ./cmd/zlib
+FROM python:3.13-slim
+RUN apt-get update && apt-get install -y --no-install-recommends nginx apache2-utils ca-certificates util-linux passwd \
+    && rm -rf /var/lib/apt/lists/* && groupadd -g 10001 yuejing-mobile && useradd -u 10001 -g 10001 -M -d /run/yuejing-mobile/home -s /usr/sbin/nologin yuejing-mobile
+RUN pip install --no-cache-dir mcp-stdio==0.46.11
+COPY --from=zlib-builder /out/zlib /usr/local/bin/zlib
+WORKDIR /opt/yuejing-mobile
+COPY mobile-catalog/metadata_proxy.py mobile-catalog/oauth_guard.py mobile-catalog/nginx-mobile.conf mobile-catalog/nginx-mobile-http.conf mobile-catalog/assetlinks.json ./
+COPY mobile-catalog/standalone/start-mobile-standalone.sh mobile-catalog/standalone/run-metadata.sh mobile-catalog/standalone/entrypoint.sh mobile-catalog/standalone/nginx-standalone.template ./
+# Requires the separately reviewed mobile-catalog/durable subtree to be merged.
+COPY mobile-catalog/durable /opt/yuejing-mobile/durable
+RUN pip install --no-cache-dir -r /opt/yuejing-mobile/durable/requirements-durable.txt
+RUN chmod 755 /opt/yuejing-mobile/*.sh
+ENV PYTHONUNBUFFERED=1
+EXPOSE 10000
+CMD ["/opt/yuejing-mobile/entrypoint.sh"]
