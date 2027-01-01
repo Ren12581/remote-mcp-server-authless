@@ -5,6 +5,7 @@ Run under the fixed mcp-stdio package and dedicated local test cluster.
 from __future__ import annotations
 import hashlib
 import base64
+import http.client
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 import psycopg
 from mcp_stdio import server
-from durable_store import (PostgresStore, StateCodec, StateUnavailable, blank_state, TABLE)
+from durable_store import (PostgresStore, StateCodec, StateUnavailable, blank_state, TABLE, production_connection)
 from durable_oauth import DurableOAuthProvider, DurableHandler
 
 ORIGIN="https://original-fixture.example"
@@ -36,6 +37,8 @@ def admin():
     return psycopg.connect(host=HOST,port=PORT,user="fixture_admin",dbname="postgres",connect_timeout=3)
 def runtime():
     return psycopg.connect(host=HOST,port=PORT,user="yuejing_mobile_oauth_runtime",dbname="postgres",connect_timeout=3)
+def owner():
+    return psycopg.connect(host=HOST,port=PORT,user="yuejing_mobile_oauth_owner",dbname="postgres",connect_timeout=3)
 
 class Clock:
     def __init__(self):self.value=1_800_000_000.0
@@ -45,16 +48,30 @@ class Clock:
 class LivePostgresOAuth(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Isolated cluster only. Dedicated role has no CREATE/DELETE or
-        # access to root OAuth state. Create the test-only schema from source.
+        # The test supervisor is admin only for fault injection. Runtime and
+        # migration owner are independent SQL logins in this local-only cluster.
         with admin() as c:
-            if not c.execute("SELECT 1 FROM pg_roles WHERE rolname=%s",("yuejing_mobile_oauth_runtime",)).fetchone():
-                c.execute("CREATE ROLE yuejing_mobile_oauth_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT")
-            if not c.execute("SELECT to_regclass(%s)",(TABLE,)).fetchone()[0]:
-                c.execute(Path(__file__).with_name("schema.sql").read_text())
+            for role in ("yuejing_mobile_oauth_runtime","yuejing_mobile_oauth_owner"):
+                if not c.execute("SELECT 1 FROM pg_roles WHERE rolname=%s",(role,)).fetchone():
+                    c.execute("CREATE ROLE "+role+" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS NOREPLICATION")
+            c.execute("ALTER ROLE yuejing_mobile_oauth_runtime NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS NOREPLICATION")
+            c.execute("ALTER DATABASE postgres OWNER TO yuejing_mobile_oauth_owner")
+            c.execute("REVOKE CREATE,TEMPORARY ON DATABASE postgres FROM PUBLIC")
+            c.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            existing=c.execute("SELECT to_regclass(%s)",(TABLE,)).fetchone()[0]
+            if existing:
+                # Migration from the earlier fixture only; no other database is touched.
+                c.execute("ALTER SCHEMA yuejing_mobile_oauth OWNER TO yuejing_mobile_oauth_owner")
+                c.execute(f"ALTER TABLE {TABLE} OWNER TO yuejing_mobile_oauth_owner")
+                c.execute(f"REVOKE INSERT,DELETE,TRUNCATE ON {TABLE} FROM yuejing_mobile_oauth_runtime")
+                c.execute(f"GRANT SELECT ON {TABLE} TO yuejing_mobile_oauth_runtime")
+                c.execute(f"GRANT UPDATE (revision,payload) ON {TABLE} TO yuejing_mobile_oauth_runtime")
             c.execute("CREATE TABLE IF NOT EXISTS public.unrelated_original_fixture(id integer)")
             c.execute("REVOKE ALL ON public.unrelated_original_fixture FROM PUBLIC")
             c.commit()
+        if not existing:
+            with owner() as c:
+                c.execute(Path(__file__).with_name("schema.sql").read_text());c.commit()
     def setUp(self):
         # Test-only admin resets the isolated fixture between cases.
         with admin() as c:
@@ -63,10 +80,14 @@ class LivePostgresOAuth(unittest.TestCase):
         self.clock=Clock()
         self.key=secrets.token_bytes(32)
         self.store=PostgresStore(runtime,StateCodec(self.key,ISSUER))
-        self.assertTrue(self.store.initialize())
-        self.assertFalse(self.store.initialize())  # idempotent bootstrap, no reset
+        self.owner_store=PostgresStore(owner,StateCodec(self.key,ISSUER),runtime_role=False)
+        self.assertTrue(self.owner_store.initialize())
+        self.assertFalse(self.owner_store.initialize())  # idempotent bootstrap, no reset
+        self.store.verify_ready()
     def provider(self,*,revocation=False):
-        return DurableOAuthProvider(self.store,issuer=ISSUER,callback=CALLBACK,now=self.clock,enable_revocation=revocation)
+        p=DurableOAuthProvider(self.store,issuer=ISSUER,callback=CALLBACK,now=self.clock,enable_revocation=revocation)
+        p.persist_now()
+        return p
     def grant(self,p,reopen=None,issuer=ISSUER):
         callback=issuer+"/callback";resource=issuer+"/mcp"
         s,registration=p.register(json.dumps({"client_name":"original fixture","redirect_uris":[callback],
@@ -113,6 +134,7 @@ v=json.load(sys.stdin)
 db=PostgresStore(lambda:psycopg.connect(host=v["host"],port=v["port"],user="yuejing_mobile_oauth_runtime",dbname="postgres",connect_timeout=3),
     StateCodec(base64.b64decode(v["key"]),v["issuer"]))
 p=DurableOAuthProvider(db,issuer=v["issuer"],callback=v["issuer"]+"/callback",now=lambda:v["now"])
+p.persist_now()
 print(json.dumps(p.token({"grant_type":"refresh_token","client_id":v["client"],"refresh_token":v["refresh"],"resource":v["issuer"]+"/mcp"})))
 """
         completed=subprocess.run([sys.executable,"-c",child_code],input=json.dumps({"host":HOST,"port":PORT,
@@ -225,6 +247,90 @@ print(json.dumps(p.token({"grant_type":"refresh_token","client_id":v["client"],"
                 self.assertEqual(response.headers.get("Cache-Control"),"no-store")
             self.assertFalse(self.provider().validate_access_token(issued["access_token"],RESOURCE))
             self.assertEqual(self.refresh(self.provider(),cid,issued["refresh_token"])[0],400)
+        finally:
+            httpd.shutdown();httpd.server_close();worker.join(3)
+            registry.shutdown_all();httpd.modern_pool.shutdown_all();server._Handler=original_handler
+
+    def test_runtime_role_gate_owner_bootstrap_and_elevation(self):
+        self.store.verify_ready()
+        with self.assertRaises(StateUnavailable):self.store.initialize()
+        with self.assertRaises(StateUnavailable):
+            self.owner_store.transact(lambda _:(None,None),write=False)
+        with self.assertRaises(StateUnavailable):
+            PostgresStore(admin,StateCodec(self.key,ISSUER)).verify_ready()
+        with self.assertRaises(psycopg.Error):
+            with runtime() as c:c.execute(f"INSERT INTO {TABLE}(singleton,revision,payload) VALUES(TRUE,0,%s)",(b"not ciphertext",))
+        with self.assertRaises(psycopg.Error):
+            with runtime() as c:c.execute("CREATE SCHEMA unrelated_schema")
+        with self.assertRaises(psycopg.Error):
+            with runtime() as c:c.execute("CREATE TEMP TABLE fixture_temp(id integer)")
+        with self.assertRaises(psycopg.Error):
+            with runtime() as c:c.execute(f"DROP TABLE {TABLE}")
+        cases=[
+            (f"GRANT INSERT ON {TABLE} TO yuejing_mobile_oauth_runtime",f"REVOKE INSERT ON {TABLE} FROM yuejing_mobile_oauth_runtime"),
+            ("GRANT CREATE ON DATABASE postgres TO yuejing_mobile_oauth_runtime","REVOKE CREATE ON DATABASE postgres FROM yuejing_mobile_oauth_runtime"),
+            ("GRANT TEMPORARY ON DATABASE postgres TO yuejing_mobile_oauth_runtime","REVOKE TEMPORARY ON DATABASE postgres FROM yuejing_mobile_oauth_runtime"),
+            ("GRANT pg_read_all_data TO yuejing_mobile_oauth_runtime","REVOKE pg_read_all_data FROM yuejing_mobile_oauth_runtime"),
+            ("ALTER ROLE yuejing_mobile_oauth_runtime CREATEROLE","ALTER ROLE yuejing_mobile_oauth_runtime NOCREATEROLE"),
+            ("GRANT SELECT ON public.unrelated_original_fixture TO yuejing_mobile_oauth_runtime","REVOKE SELECT ON public.unrelated_original_fixture FROM yuejing_mobile_oauth_runtime"),
+        ]
+        for grant,revoke in cases:
+            with self.subTest(grant=grant):
+                with admin() as c:c.execute(grant);c.commit()
+                try:
+                    with self.assertRaises(StateUnavailable):self.store.verify_ready()
+                finally:
+                    with admin() as c:c.execute(revoke);c.commit()
+                self.store.verify_ready()
+        # A DSN claiming an owner can never construct a production runtime.
+        with self.assertRaises(StateUnavailable):
+            production_connection("postgresql://owner:synthetic@fixture.example/postgres")
+
+    def test_strict_mobile_token_and_revoke_http_forms_no_state_mutation(self):
+        p=self.provider(revocation=True);cid,issued=self.grant(p)
+        original_handler=server._Handler;server._Handler=DurableHandler
+        httpd,registry=server.build_server([sys.executable,"-c","import sys; sys.stdin.read()"],
+            host="127.0.0.1",port=0,mcp_path="/mcp",oauth=p,max_sessions=1)
+        worker=threading.Thread(target=httpd.serve_forever,daemon=True);worker.start()
+        port=httpd.server_address[1]
+        def send(path,raw,types=("application/x-www-form-urlencoded",)):
+            c=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
+            try:
+                c.putrequest("POST",path)
+                c.putheader("Content-Length",str(len(raw)))
+                for mime in types:c.putheader("Content-Type",mime)
+                c.endheaders(raw)
+                response=c.getresponse()
+                return response.status,json.loads(response.read())
+            finally:c.close()
+        refresh=urllib.parse.urlencode({"grant_type":"refresh_token","client_id":cid,
+            "refresh_token":issued["refresh_token"],"resource":RESOURCE}).encode()
+        try:
+            rejected=[
+                (refresh,("text/plain",)),(refresh,()),
+                (refresh,("application/x-www-form-urlencoded","application/x-www-form-urlencoded")),
+                (refresh+b"&client_id=conflict",("application/x-www-form-urlencoded",)),
+                (refresh+b"&client%5Fid=conflict",("application/x-www-form-urlencoded",)),
+                (refresh+b"&junk=%ZZ",("application/x-www-form-urlencoded",)),
+                (refresh+b"&client_secret=unexpected",("application/x-www-form-urlencoded",)),
+                (refresh.replace(issued["refresh_token"].encode(),b"x"*257),("application/x-www-form-urlencoded",)),
+                (refresh+b"x"*8192,("application/x-www-form-urlencoded",)),
+            ]
+            for raw,types in rejected:
+                status,error=send("/mobile/token",raw,types)
+                self.assertEqual(status,400)
+                self.assertEqual(error,{"error":"invalid_request"})
+            self.assertTrue(self.provider().validate_access_token(issued["access_token"],RESOURCE))
+            status,rotated=send("/mobile/token",refresh,("application/x-www-form-urlencoded; charset=UTF-8",))
+            self.assertEqual(status,200)
+            revoke=urllib.parse.urlencode({"token":rotated["refresh_token"],"client_id":cid}).encode()
+            for raw,types in ((revoke+b"&token=conflict",("application/x-www-form-urlencoded",)),(revoke,("text/plain",)),
+                              (revoke+b"&token%5Ftype%5Fhint=bad",("application/x-www-form-urlencoded",))):
+                status,error=send("/mobile/revoke",raw,types)
+                self.assertEqual(status,400);self.assertEqual(error,{"error":"invalid_request"})
+            self.assertTrue(self.provider().validate_access_token(rotated["access_token"],RESOURCE))
+            self.assertEqual(send("/mobile/revoke",revoke)[0],200)
+            self.assertFalse(self.provider().validate_access_token(rotated["access_token"],RESOURCE))
         finally:
             httpd.shutdown();httpd.server_close();worker.join(3)
             registry.shutdown_all();httpd.modern_pool.shutdown_all();server._Handler=original_handler

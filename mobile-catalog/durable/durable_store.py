@@ -20,6 +20,7 @@ STORE_KEYS=frozenset(("clients","codes","access","refresh","consumed_codes","con
 MAX_CLEAR_BYTES=512*1024
 MAGIC=b"YJMO1"
 TABLE="yuejing_mobile_oauth.state_v1"
+RUNTIME_ROLE="yuejing_mobile_oauth_runtime"
 
 class StateUnavailable(RuntimeError):
     """Never carries a DSN, user identifier, ciphertext or raw token."""
@@ -105,7 +106,7 @@ class StateCodec:
         except Exception:
             raise StateUnavailable("cannot authenticate mobile OAuth state") from None
 
-def production_connection(dsn:str)->Callable[[],psycopg.Connection]:
+def production_connection(dsn:str,*,runtime_role:bool=True)->Callable[[],psycopg.Connection]:
     """Only a full hostname-verified TLS Postgres connection is permitted.
     Production does not have a plaintext or Unix-socket fallback.
     The returned factory contains the DSN in Python memory only.
@@ -118,22 +119,83 @@ def production_connection(dsn:str)->Callable[[],psycopg.Connection]:
             raise ValueError
         if not values.get("user") or not values.get("dbname") or not values.get("password"):
             raise ValueError
+        if (values["user"]==RUNTIME_ROLE)!=runtime_role:
+            raise ValueError
         cafile="/etc/ssl/certs/ca-certificates.crt"
         if not os.path.isfile(cafile):
             raise ValueError
     except Exception:
         raise StateUnavailable("invalid or incomplete dedicated mobile database configuration") from None
     def connect():
-        return psycopg.connect(dsn,sslmode="verify-full",sslrootcert=cafile,
+        return psycopg.connect(dsn,sslmode="verify-full",sslrootcert=cafile,gssencmode="disable",
             connect_timeout=8,application_name="yuejing-mobile-oauth")
     return connect
+
+def runtime_identity(current,session):
+    if current!=RUNTIME_ROLE or session!=RUNTIME_ROLE:
+        raise StateUnavailable("unexpected mobile database runtime role")
+
+def assert_runtime_privileges(conn):
+    """Startup gate. Catalog facts, not merely the DSN's claimed role name.
+    No permission to create a schema or object; no role membership, ownership,
+    privileged role attributes, or writes beyond the state revision and payload.
+    """
+    row=conn.execute("""
+        SELECT current_user::text, session_user::text, r.rolcanlogin,
+            r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolbypassrls,
+            r.rolreplication, r.rolinherit,
+            r.oid=d.datdba AS owns_database,
+            r.oid=n.nspowner AS owns_schema,
+            r.oid=c.relowner AS owns_state,
+            EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid) AS has_membership,
+            has_database_privilege(d.oid,'CREATE') AS can_create_schema,
+            has_database_privilege(d.oid,'TEMPORARY') AS can_create_temp,
+            has_schema_privilege(n.oid,'USAGE') AS schema_usage,
+            has_schema_privilege(n.oid,'USAGE WITH GRANT OPTION') AS grant_schema_usage,
+            has_table_privilege(c.oid,'SELECT') AS state_select,
+            has_table_privilege(c.oid,'SELECT WITH GRANT OPTION') AS state_select_grant,
+            has_column_privilege(c.oid,'revision','UPDATE') AS revision_update,
+            has_column_privilege(c.oid,'payload','UPDATE') AS payload_update,
+            has_column_privilege(c.oid,'singleton','UPDATE') AS singleton_update,
+            has_table_privilege(c.oid,'UPDATE') AS full_table_update,
+            has_any_column_privilege(c.oid,'UPDATE WITH GRANT OPTION') AS grant_update,
+            (has_table_privilege(c.oid,'INSERT,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+              OR has_any_column_privilege(c.oid,'INSERT,REFERENCES')
+              OR has_any_column_privilege(c.oid,'SELECT WITH GRANT OPTION')) AS other_state_privilege,
+            EXISTS(SELECT 1 FROM pg_namespace ns
+                WHERE ns.nspname !~ '^pg_' AND ns.nspname<>'information_schema'
+                    AND has_schema_privilege(ns.oid,'CREATE')) AS can_create_objects,
+            EXISTS(SELECT 1 FROM pg_class other JOIN pg_namespace ns ON ns.oid=other.relnamespace
+                WHERE ns.nspname !~ '^pg_' AND ns.nspname<>'information_schema'
+                    AND other.oid<>c.oid AND other.relkind IN ('r','p','v','m','f')
+                    AND (has_table_privilege(other.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                         OR has_any_column_privilege(other.oid,'SELECT,INSERT,UPDATE,REFERENCES'))) AS unrelated_user_access
+        FROM pg_roles r
+        CROSS JOIN pg_database d
+        CROSS JOIN pg_namespace n
+        JOIN pg_class c ON c.relnamespace=n.oid
+        WHERE r.rolname=current_user AND d.datname=current_database()
+            AND n.nspname='yuejing_mobile_oauth' AND c.relname='state_v1'
+    """).fetchone()
+    if row is None:raise StateUnavailable("mobile database role or table missing")
+    (current,session,login,superuser,createrole,createdb,bypassrls,replication,inherit,
+     dbowner,schemaowner,tableowner,membership,create_schema,create_temp,schema_usage,grant_schema,
+     state_select,grant_select,revision_update,payload_update,singleton_update,
+     full_update,grant_update,other_state,create_objects,other_access)=row
+    runtime_identity(current,session)
+    if (not all((login,schema_usage,state_select,revision_update,payload_update)) or
+        any((superuser,createrole,createdb,bypassrls,replication,inherit,dbowner,schemaowner,tableowner,
+             membership,create_schema,create_temp,grant_schema,grant_select,singleton_update,full_update,
+             grant_update,other_state,create_objects,other_access))):
+        raise StateUnavailable("mobile database runtime role has unexpected privileges")
 
 class PostgresStore:
     # The injected connection factory allows a dedicated local *test* fixture;
     # production constructs it only through production_connection above.
-    def __init__(self,connection:Callable[[],psycopg.Connection],codec:StateCodec):
+    def __init__(self,connection:Callable[[],psycopg.Connection],codec:StateCodec,*,runtime_role:bool=True):
         self._connection=connection
         self.codec=codec
+        self._runtime_role=runtime_role
 
     def _limits(self,conn):
         # A finite failure window; no polling, keepalive, or automatic token replay.
@@ -144,9 +206,21 @@ class PostgresStore:
         """Explicit one-time bootstrap. Concurrent runs are idempotent, never overwrite.
         Normal server startup refuses a missing row instead of reinitializing state.
         """
+        if self._runtime_role:
+            raise StateUnavailable("bootstrap requires the separate schema owner connection")
         try:
             with self._connection() as conn:
                 self._limits(conn)
+                owner=conn.execute("""
+                    SELECT current_user::text,session_user::text,
+                           r.oid=n.nspowner,r.oid=c.relowner
+                    FROM pg_roles r CROSS JOIN pg_namespace n JOIN pg_class c ON c.relnamespace=n.oid
+                    WHERE r.rolname=current_user AND n.nspname='yuejing_mobile_oauth' AND c.relname='state_v1'
+                """).fetchone()
+                if owner is None:raise StateUnavailable("bootstrap schema or table missing")
+                current,session,owns_schema,owns_table=owner
+                if current!=session or current==RUNTIME_ROLE or not (owns_schema and owns_table):
+                    raise StateUnavailable("bootstrap owner role mismatch")
                 payload=self.codec.encode(blank_state(),0)
                 cur=conn.execute(f"INSERT INTO {TABLE}(singleton,revision,payload) VALUES(TRUE,0,%s) ON CONFLICT(singleton) DO NOTHING",(payload,))
                 created=cur.rowcount==1
@@ -158,19 +232,23 @@ class PostgresStore:
         except Exception:
             raise StateUnavailable("mobile OAuth store bootstrap unavailable") from None
 
-    def transact(self,action:Callable[[dict[str,Any]],tuple[Any,dict[str,Any]|None]],*,write:bool)->Any:
+    def transact(self,action:Callable[[dict[str,Any]],tuple[Any,dict[str,Any]|None]],*,write:bool,validate_role:bool=False)->Any:
         """One state transition: load latest, authenticate, evaluate, CAS, commit.
         FOR UPDATE serializes the WHOLE protocol action across surviving instances.
         A read-only validation authenticates latest committed state and never
         writes a stale snapshot. No in-memory fallback on any error.
         """
+        if not self._runtime_role:
+            raise StateUnavailable("owner connection cannot issue or validate mobile grants")
         try:
             with self._connection() as conn:
                 self._limits(conn)
+                if validate_role:assert_runtime_privileges(conn)
                 suffix=" FOR UPDATE" if write else ""
-                row=conn.execute(f"SELECT revision,payload FROM {TABLE} WHERE singleton=TRUE"+suffix).fetchone()
+                row=conn.execute(f"SELECT revision,payload,current_user::text,session_user::text FROM {TABLE} WHERE singleton=TRUE"+suffix).fetchone()
                 if row is None:raise StateUnavailable("mobile OAuth store is not initialized")
-                revision,payload=row
+                revision,payload,current,session=row
+                runtime_identity(current,session)
                 state=self.codec.decode(payload,revision)
                 result,replacement=action(state)
                 if replacement is not None:
@@ -188,4 +266,4 @@ class PostgresStore:
     def verify_ready(self)->None:
         # A strict startup read/write probe; no token issuance and no state overwrite
         # from a stale local cache. Increments only the isolated singleton revision.
-        self.transact(lambda current:(None,current),write=True)
+        self.transact(lambda current:(None,current),write=True,validate_role=True)

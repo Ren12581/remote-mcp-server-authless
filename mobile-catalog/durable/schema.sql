@@ -11,8 +11,14 @@ CREATE TABLE yuejing_mobile_oauth.state_v1 (
 );
 REVOKE ALL ON TABLE yuejing_mobile_oauth.state_v1 FROM PUBLIC;
 GRANT USAGE ON SCHEMA yuejing_mobile_oauth TO yuejing_mobile_oauth_runtime;
-GRANT SELECT, INSERT ON TABLE yuejing_mobile_oauth.state_v1 TO yuejing_mobile_oauth_runtime;
+GRANT SELECT ON TABLE yuejing_mobile_oauth.state_v1 TO yuejing_mobile_oauth_runtime;
+-- This is a dedicated database, not another application's project.
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+DO $bootstrap$
+BEGIN
+  EXECUTE format('REVOKE CREATE, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
+END;
+$bootstrap$;
 GRANT UPDATE (revision, payload) ON TABLE yuejing_mobile_oauth.state_v1 TO yuejing_mobile_oauth_runtime;
--- No DELETE/TRUNCATE/DDL/other-table privileges are required. After the
--- separate init-store command succeeds, the owner may REVOKE INSERT for
--- ordinary deployment; normal startup refuses to create a missing row.
+-- No INSERT/DELETE/TRUNCATE/DDL/other-table privileges. The separate
+-- one-time owner connection seeds the empty row; normal runtime cannot initialize it.

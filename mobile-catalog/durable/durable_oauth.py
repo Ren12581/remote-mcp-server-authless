@@ -12,6 +12,7 @@ import json
 import os
 import ctypes
 import resource
+import re
 import sys
 import threading
 from typing import Any
@@ -145,6 +146,52 @@ class DurableOAuthProvider(server._OAuthProvider):
             return 200,{}
         return self._atomic(apply,write=True)
 
+def strict_form(raw:bytes,content_types:list[str],kind:str)->dict[str,str]:
+    """One bounded UTF-8 form; no duplicate, unknown, blank or ambiguous field.
+    Mirrors the edge's mobile-only contract instead of relying on parse_qs's
+    first value behavior. The fixed public client sends no client secret.
+    """
+    max_bytes=8192 if kind=="token" else 4096
+    if not 1<=len(raw)<=max_bytes or len(content_types)!=1:
+        raise ValueError("invalid form length/type")
+    parts=[p.strip().lower() for p in content_types[0].split(";")]
+    if parts not in (["application/x-www-form-urlencoded"],
+                     ["application/x-www-form-urlencoded","charset=utf-8"],
+                     ["application/x-www-form-urlencoded",'charset="utf-8"']):
+        raise ValueError("invalid form content type")
+    text=raw.decode("utf-8",errors="strict")
+    if re.search(r"%(?![a-fA-F0-9]{2})",text):
+        raise ValueError("invalid form escape")
+    pairs=parse_qsl(text,keep_blank_values=True,strict_parsing=True,
+                    encoding="utf-8",errors="strict",max_num_fields=8)
+    form=dict(pairs)
+    if len(form)!=len(pairs):
+        raise ValueError("duplicate form fields")
+    if kind=="token":
+        auth={"grant_type","client_id","redirect_uri","code","code_verifier","resource"}
+        refresh={"grant_type","client_id","refresh_token"}
+        grant=form.get("grant_type")
+        if grant=="authorization_code":
+            if set(form)!=auth:raise ValueError("invalid authorization-code form")
+        elif grant=="refresh_token":
+            if set(form) not in (refresh,refresh|{"resource"}):
+                raise ValueError("invalid refresh form")
+        else:raise ValueError("unsupported grant type")
+        limits={"grant_type":32,"client_id":256,"redirect_uri":2048,"code":256,
+                "code_verifier":128,"resource":2048,"refresh_token":256}
+    elif kind=="revoke":
+        required={"token","client_id"}
+        if set(form) not in (required,required|{"token_type_hint"}):
+            raise ValueError("invalid revoke form")
+        if "token_type_hint" in form and form["token_type_hint"] not in ("refresh_token","access_token"):
+            raise ValueError("invalid token type hint")
+        limits={"token":256,"client_id":256,"token_type_hint":32}
+    else:raise ValueError("unknown form")
+    if any(not value or len(value)>limits.get(key,0) or any(ord(c)<33 or ord(c)==127 for c in value)
+           for key,value in form.items()):
+        raise ValueError("invalid form field")
+    return form
+
 class DurableHandler(server._Handler):
     """Installed only in this mobile process. A transient DB outage is 503,
     not 401/invalid_grant; callers must preserve existing encrypted credentials.
@@ -163,8 +210,14 @@ class DurableHandler(server._Handler):
         try:return super()._handle_authorize()
         except StateUnavailable:self._temporary()
     def _handle_token(self,raw):
-        try:return super()._handle_token(raw)
-        except StateUnavailable:self._temporary()
+        try:
+            form=strict_form(raw,self.headers.get_all("Content-Type",[]),"token")
+            status,body=self.oauth.token(form)
+        except (UnicodeError,ValueError):
+            status,body=400,{"error":"invalid_request"}
+        except StateUnavailable:
+            self._temporary();return
+        self._send_oauth_json(status,json.dumps(body),no_store=True)
     def do_POST(self):
         provider=self.oauth
         if isinstance(provider,DurableOAuthProvider) and provider.revocation_enabled and self.path=="/mobile/revoke":
@@ -172,12 +225,7 @@ class DurableHandler(server._Handler):
             raw=self._read_request_body()
             if raw is None:return
             try:
-                if len(raw)>4096 or self.headers.get("Content-Type","").split(";",1)[0].strip()!="application/x-www-form-urlencoded":
-                    raise ValueError
-                pairs=parse_qsl(raw.decode("utf-8"),keep_blank_values=True,strict_parsing=True,max_num_fields=3)
-                form=dict(pairs)
-                if len(pairs)!=len(form) or set(form)-{"token","client_id","token_type_hint"}:
-                    raise ValueError
+                form=strict_form(raw,self.headers.get_all("Content-Type",[]),"revoke")
                 status,body=provider.revoke(form)
             except (UnicodeError,ValueError):
                 status,body=400,{"error":"invalid_request"}
@@ -186,17 +234,24 @@ class DurableHandler(server._Handler):
             self._send_oauth_json(status,json.dumps(body),no_store=True);return
         return super().do_POST()
 
-def load_environment():
+def load_environment(*,bootstrap:bool=False):
     origin=os.environ.get("MOBILE_PUBLIC_ORIGIN","")
     issuer=mobile_issuer(origin)
     callback=os.environ.get("MOBILE_VERIFIED_CALLBACK","")
     if callback!=issuer+"/callback":
         raise StateUnavailable("incorrect dedicated mobile callback")
-    dsn=os.environ.pop("MOBILE_OAUTH_DATABASE_URL","")
+    runtime_dsn=os.environ.pop("MOBILE_OAUTH_DATABASE_URL","")
+    owner_dsn=os.environ.pop("MOBILE_OAUTH_INIT_DATABASE_URL","")
+    if bootstrap:
+        if not owner_dsn:raise StateUnavailable("one-time bootstrap owner connection required")
+        dsn=owner_dsn
+    else:
+        if owner_dsn:raise StateUnavailable("owner connection must not be configured in mobile runtime")
+        dsn=runtime_dsn
     key=parse_key(os.environ.pop("MOBILE_OAUTH_STATE_KEY_B64",""))
     # Never inherit these secrets in the upstream stdio child's environment;
     # neither is included in CLI args or application logs.
-    db=PostgresStore(production_connection(dsn),StateCodec(key,issuer))
+    db=PostgresStore(production_connection(dsn,runtime_role=not bootstrap),StateCodec(key,issuer),runtime_role=not bootstrap)
     return db,issuer,callback
 
 def main(argv):
@@ -209,13 +264,13 @@ def main(argv):
     libc=ctypes.CDLL(None,use_errno=True)
     if libc.prctl(4,0,0,0,0)!=0:  # PR_SET_DUMPABLE
         raise StateUnavailable("cannot isolate mobile OAuth process secrets")
-    db,issuer,callback=load_environment()
+    db,issuer,callback=load_environment(bootstrap=argv==["init-store"])
     if argv==["init-store"]:
         created=db.initialize()
         print("mobile OAuth state initialized" if created else "mobile OAuth state already exists")
         return
     if argv==["revoke-all"]:
-        db.transact(lambda _:(None,blank_state()),write=True)
+        db.transact(lambda _:(None,blank_state()),write=True,validate_role=True)
         print("mobile OAuth grants and registrations revoked")
         return
     home=os.environ.get("MOBILE_HOME","")
